@@ -9,7 +9,8 @@
     "lint:fix": "eslint --fix ./resources/js",
     "type-check": "tsc --noEmit",
     "build-storybook": "storybook build",
-    "test-storybook": "storybook dev -p 6006 & wait-on http://localhost:6006 && test-storybook"
+    "test-storybook": "storybook dev -p 6006 & wait-on http://localhost:6006 && test-storybook",
+    "ws:server": "node scripts/websocket-signaling-server.mjs"
   },
   "devDependencies": {
     "@chromatic-com/storybook": "^3.2.7",
@@ -56,6 +57,7 @@
   "dependencies": {
     "react-slick": "^0.31.0",
     "slick-carousel": "^1.8.1",
+    "ws": "^8.18.3",
     "ziggy-js": "^2.6.0"
   },
   "msw": {
