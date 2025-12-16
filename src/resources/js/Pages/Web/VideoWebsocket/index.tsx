@@ -9,7 +9,7 @@ type Props = {
 }
 
 type WsMessage = {
-    type: 'join' | 'peer-joined' | 'peer-left' | 'frame' | 'leave'
+    type: 'join' | 'peer-joined' | 'peer-left' | 'chunk' | 'leave'
     roomId: string
     senderId: string
     payload?: unknown
@@ -35,6 +35,23 @@ const getInitialRoom = (initialRoom?: string | null) => {
     return 'lobby'
 }
 
+const bufferToBase64 = (buffer: ArrayBuffer) => {
+    const bytes = new Uint8Array(buffer)
+    let binary = ''
+    bytes.forEach((b) => { binary += String.fromCharCode(b) })
+    return btoa(binary)
+}
+
+const base64ToUint8Array = (base64: string) => {
+    const binary = atob(base64)
+    const len = binary.length
+    const bytes = new Uint8Array(len)
+    for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i)
+    }
+    return bytes
+}
+
 const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props) {
     const [roomId, setRoomId] = useState(() => getInitialRoom(initialRoom))
     const [roomInput, setRoomInput] = useState(() => getInitialRoom(initialRoom))
@@ -43,16 +60,22 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
     const [infoMessage, setInfoMessage] = useState<string | null>(null)
     const [localReady, setLocalReady] = useState(false)
     const [sending, setSending] = useState(false)
-    const [remoteFrame, setRemoteFrame] = useState<string | null>(null)
-    const [sendFps, setSendFps] = useState(5)
-    const [lastFrameAt, setLastFrameAt] = useState<number | null>(null)
+    const [remoteActive, setRemoteActive] = useState(false)
+    const [lastChunkAt, setLastChunkAt] = useState<number | null>(null)
+    const [sendIntervalMs, setSendIntervalMs] = useState(700)
     const clientIdRef = useRef<string>(createClientId())
     const wsRef = useRef<WebSocket | null>(null)
     const localVideoRef = useRef<HTMLVideoElement | null>(null)
-    const canvasRef = useRef<HTMLCanvasElement | null>(null)
+    const remoteVideoRef = useRef<HTMLVideoElement | null>(null)
     const localStreamRef = useRef<MediaStream | null>(null)
+    const recorderRef = useRef<MediaRecorder | null>(null)
+    const recorderMimeRef = useRef<string>('video/webm;codecs=vp8,opus')
     const sendTimerRef = useRef<number | null>(null)
     const remoteSenderRef = useRef<string | null>(null)
+    const mediaSourceRef = useRef<MediaSource | null>(null)
+    const sourceBufferRef = useRef<SourceBuffer | null>(null)
+    const chunkQueueRef = useRef<ArrayBuffer[]>([])
+    const remoteObjectUrlRef = useRef<string | null>(null)
 
     const shareLink = useMemo(() => {
         if (typeof window === 'undefined') {
@@ -83,6 +106,94 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
         }))
     }, [roomId])
 
+    const resetRemotePlayback = useCallback(() => {
+        sourceBufferRef.current?.removeEventListener('updateend', () => undefined)
+        sourceBufferRef.current = null
+        mediaSourceRef.current?.endOfStream?.()
+        mediaSourceRef.current = null
+        chunkQueueRef.current = []
+        setRemoteActive(false)
+        if (remoteVideoRef.current) {
+            remoteVideoRef.current.srcObject = null
+            remoteVideoRef.current.removeAttribute('src')
+            remoteVideoRef.current.load()
+        }
+        if (remoteObjectUrlRef.current) {
+            URL.revokeObjectURL(remoteObjectUrlRef.current)
+            remoteObjectUrlRef.current = null
+        }
+    }, [])
+
+    const appendQueued = useCallback(() => {
+        const buffer = sourceBufferRef.current
+        if (!buffer || buffer.updating) {
+            return
+        }
+        const next = chunkQueueRef.current.shift()
+        if (!next) {
+            return
+        }
+        buffer.appendBuffer(next)
+    }, [])
+
+    const ensureRemoteMediaSource = useCallback((mimeType: string) => {
+        if (!MediaSource.isTypeSupported(mimeType)) {
+            setError(`ブラウザが MIME type ${mimeType} をサポートしていません`)
+            return false
+        }
+
+        if (!mediaSourceRef.current) {
+            const mediaSource = new MediaSource()
+            mediaSourceRef.current = mediaSource
+            const objectUrl = URL.createObjectURL(mediaSource)
+            remoteObjectUrlRef.current = objectUrl
+            if (remoteVideoRef.current) {
+                remoteVideoRef.current.src = objectUrl
+            }
+            mediaSource.onsourceopen = () => {
+                if (!mediaSourceRef.current || sourceBufferRef.current) {
+                    return
+                }
+                const buffer = mediaSourceRef.current.addSourceBuffer(mimeType)
+                sourceBufferRef.current = buffer
+                buffer.addEventListener('updateend', appendQueued)
+                appendQueued()
+            }
+            return true
+        }
+
+        if (!sourceBufferRef.current) {
+            mediaSourceRef.current.addEventListener('sourceopen', () => {
+                if (sourceBufferRef.current) {
+                    return
+                }
+                const buffer = mediaSourceRef.current?.addSourceBuffer(mimeType)
+                if (buffer) {
+                    sourceBufferRef.current = buffer
+                    buffer.addEventListener('updateend', appendQueued)
+                    appendQueued()
+                }
+            })
+        }
+
+        return true
+    }, [appendQueued])
+
+    const handleChunk = useCallback((payload: { data: string, mimeType: string }) => {
+        if (!payload?.data || !payload?.mimeType) {
+            return
+        }
+        const supported = ensureRemoteMediaSource(payload.mimeType)
+        if (!supported) {
+            return
+        }
+        const bytes = base64ToUint8Array(payload.data)
+        chunkQueueRef.current.push(bytes.buffer)
+        appendQueued()
+        setRemoteActive(true)
+        setLastChunkAt(Date.now())
+    }, [appendQueued, ensureRemoteMediaSource])
+
     const handleIncoming = useCallback((message: WsMessage) => {
         if (message.roomId !== roomId || message.senderId === clientIdRef.current) {
             return
@@ -90,24 +201,22 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
 
         if (message.type === 'peer-joined') {
             remoteSenderRef.current = message.senderId
-            setInfoMessage('相手が入室しました（WebSocketでJPEGフレームを転送します）')
+            setInfoMessage('相手が入室しました（WebSocket でエンコード済みチャンクを送受信します）')
             return
         }
 
         if (message.type === 'peer-left' || message.type === 'leave') {
             remoteSenderRef.current = null
-            setRemoteFrame(null)
+            resetRemotePlayback()
             setInfoMessage('相手が退出しました')
             return
         }
 
-        if (message.type === 'frame') {
-            const payload = message.payload as { dataUrl: string, ts?: number }
-            setRemoteFrame(payload?.dataUrl ?? null)
-            setLastFrameAt(payload?.ts ?? Date.now())
+        if (message.type === 'chunk') {
+            handleChunk(message.payload as { data: string, mimeType: string })
             return
         }
-    }, [roomId])
+    }, [handleChunk, resetRemotePlayback, roomId])
 
     const connectWebSocket = useCallback(() => {
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -147,6 +256,10 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
             window.clearInterval(sendTimerRef.current)
             sendTimerRef.current = null
         }
+        if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+            recorderRef.current.stop()
+        }
+        recorderRef.current = null
         setSending(false)
     }, [])
 
@@ -159,73 +272,88 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
         setLocalReady(false)
     }, [])
 
-    const sendFrame = useCallback(() => {
-        const video = localVideoRef.current
-        const canvas = canvasRef.current
-        if (!video || !canvas || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+    const startLocalMedia = useCallback(async () => {
+        if (localReady) {
             return
         }
-
-        const context = canvas.getContext('2d')
-        if (!context) {
+        if (!navigator.mediaDevices?.getUserMedia) {
+            setError('お使いのブラウザではカメラ・マイクへのアクセスが許可されていません')
             return
         }
-        canvas.width = video.videoWidth || 640
-        canvas.height = video.videoHeight || 360
-        context.drawImage(video, 0, 0, canvas.width, canvas.height)
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+            localStreamRef.current = stream
+            if (localVideoRef.current) {
+                localVideoRef.current.srcObject = stream
+            }
 
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.4)
-        sendMessage({ type: 'frame', payload: { dataUrl, ts: Date.now() } })
+            const candidateMime = [
+                'video/webm;codecs=vp8,opus',
+                'video/webm;codecs=vp8',
+                'video/webm',
+            ].find((mime) => MediaRecorder.isTypeSupported(mime))
+            recorderMimeRef.current = candidateMime ?? 'video/webm'
+
+            setLocalReady(true)
+            setError(null)
+            setInfoMessage('カメラ/マイクを取得しました。WebSocketでエンコード済みチャンクを送ります（遅延大きめのデモ）。')
+        } catch (err) {
+            console.error(err)
+            setError('カメラ・マイクの取得に失敗しました。ブラウザの権限設定を確認してください。')
+        }
+    }, [localReady])
+
+    const sendChunk = useCallback(async (blob: Blob) => {
+        const buffer = await blob.arrayBuffer()
+        const base64 = bufferToBase64(buffer)
+        sendMessage({ type: 'chunk', payload: { data: base64, mimeType: recorderMimeRef.current } })
     }, [sendMessage])
 
     const startSending = useCallback(() => {
         if (!localReady) {
-            setError('カメラをオンにしてから送信してください')
+            setError('カメラ/マイクをオンにしてから送信してください')
             return
         }
         if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
             setError('WebSocket が未接続です')
             return
         }
+        if (!localStreamRef.current) {
+            setError('ローカルの映像が取得できていません')
+            return
+        }
 
         stopSending()
-        sendFrame()
-        const intervalMs = Math.max(1000 / sendFps, 50)
-        sendTimerRef.current = window.setInterval(sendFrame, intervalMs)
-        setSending(true)
-        setInfoMessage(`WebSocketで ${sendFps}fps 目安のJPEGフレームを送信中（遅延・帯域消費が大きいデモ）`)
-    }, [localReady, sendFps, sendFrame, stopSending])
 
-    const startLocalMedia = useCallback(async () => {
-        if (localReady) {
-            return
-        }
-        if (!navigator.mediaDevices?.getUserMedia) {
-            setError('お使いのブラウザではカメラへのアクセスが許可されていません')
-            return
-        }
-        try {
-            const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
-            localStreamRef.current = stream
-            if (localVideoRef.current) {
-                localVideoRef.current.srcObject = stream
+        const recorder = new MediaRecorder(localStreamRef.current, {
+            mimeType: recorderMimeRef.current,
+            videoBitsPerSecond: 750_000,
+            audioBitsPerSecond: 64_000,
+        })
+        recorderRef.current = recorder
+        recorder.ondataavailable = (event) => {
+            if (event.data && event.data.size > 0) {
+                void sendChunk(event.data)
             }
-            setLocalReady(true)
-            setError(null)
-            setInfoMessage('カメラの映像を取得しました。WebSocket越しにJPEGで送ります（高負荷のデモ）。')
-        } catch (err) {
-            console.error(err)
-            setError('カメラの取得に失敗しました。ブラウザの権限設定を確認してください。')
         }
-    }, [localReady])
+        recorder.onerror = (event) => {
+            console.error(event.error)
+            setError('MediaRecorder エラーが発生しました')
+            stopSending()
+        }
+
+        recorder.start(sendIntervalMs)
+        setSending(true)
+        setInfoMessage(`WebSocketで ${Math.round(1000 / sendIntervalMs)}fps 目安のチャンク送信中（遅延と帯域が増えるデモ）`)
+    }, [localReady, sendChunk, sendIntervalMs, stopSending])
 
     const leaveRoom = useCallback(() => {
         stopSending()
         sendMessage({ type: 'leave' })
         remoteSenderRef.current = null
-        setRemoteFrame(null)
+        resetRemotePlayback()
         stopLocalStream()
-    }, [sendMessage, stopLocalStream, stopSending])
+    }, [resetRemotePlayback, sendMessage, stopLocalStream, stopSending])
 
     const switchRoom = useCallback(() => {
         const trimmed = roomInput.trim() || 'lobby'
@@ -236,7 +364,10 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
         setRoomId(trimmed)
         syncRoomToUrl(trimmed)
         setInfoMessage(`ルームを ${trimmed} に変更しました。同じURLを共有してください。`)
-    }, [leaveRoom, roomId, roomInput, syncRoomToUrl])
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+            sendMessage({ type: 'join' })
+        }
+    }, [leaveRoom, roomId, roomInput, sendMessage, syncRoomToUrl])
 
     useEffect(() => {
         connectWebSocket()
@@ -246,34 +377,30 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
     }, [connectWebSocket])
 
     useEffect(() => {
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            sendMessage({ type: 'join' })
-        }
-    }, [roomId, sendMessage])
-
-    useEffect(() => {
         return () => {
             stopSending()
             stopLocalStream()
+            resetRemotePlayback()
         }
-    }, [stopLocalStream, stopSending])
+    }, [resetRemotePlayback, stopLocalStream, stopSending])
 
     useEffect(() => {
         if (sending) {
             stopSending()
             startSending()
         }
-    }, [sendFps, sending, startSending, stopSending])
+    }, [sendIntervalMs, sending, startSending, stopSending])
 
     return (
         <WebLayout>
             <div className='mx-auto flex w-full max-w-5xl flex-col gap-6 p-4'>
                 <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
-                    <TitleText>WebSocket ビデオ送信デモ</TitleText>
+                    <TitleText>WebSocket 映像/音声チャンク送信デモ</TitleText>
                     <div className='text-xs text-gray-500'>Room ID: {roomId}</div>
                 </div>
                 <p className='text-sm text-gray-600'>
-                    WebRTC を使わずに WebSocket だけでカメラの JPEG フレームを送り合うデモです。圧縮/再送が重く、遅延や帯域消費が大きいことを確認する用途です（音声は送っていません）。
+                    WebRTC を使わず WebSocket だけで MediaRecorder のチャンク（webm/opus+vp8）を送受信します。
+                    コーデック管理や遅延吸収を自前でやらないため遅延・帯域消費が大きいことを確認するためのデモです。
                 </p>
 
                 <div className='flex flex-col gap-3 rounded-xl border border-gray-200 bg-white p-4 shadow-sm'>
@@ -289,14 +416,14 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
                                 />
                                 <Button variant='blue' onClick={switchRoom}>変更</Button>
                             </div>
-                            <p className='text-xs text-gray-500'>同じルーム名で開いたブラウザ同士にフレームを中継します。</p>
+                            <p className='text-xs text-gray-500'>同じルーム名で開いたブラウザ同士にチャンクを中継します。</p>
                         </div>
                         <div className='flex flex-wrap gap-2'>
                             <Button onClick={connectWebSocket} disabled={wsStatus === 'open'} variant='default'>
                                 WebSocket再接続
                             </Button>
                             <Button onClick={startLocalMedia} variant='blue' disabled={localReady}>
-                                カメラをオン
+                                カメラ/マイクをオン
                             </Button>
                             <Button onClick={startSending} variant='blue' disabled={sending}>
                                 送信開始
@@ -316,30 +443,27 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
                             <video ref={localVideoRef} autoPlay playsInline muted className='mt-2 h-56 w-full rounded-lg bg-black object-cover shadow-inner' />
                             <div className='mt-2 flex items-center gap-2 text-xs text-gray-600'>
                                 <label className='flex items-center gap-1'>
-                                    送信FPS
+                                    送信間隔(ms)
                                     <input
                                         type="range"
-                                        min={1}
-                                        max={15}
-                                        value={sendFps}
-                                        onChange={(e) => setSendFps(Number(e.target.value))}
+                                        min={200}
+                                        max={2000}
+                                        step={100}
+                                        value={sendIntervalMs}
+                                        onChange={(e) => setSendIntervalMs(Number(e.target.value))}
                                     />
-                                    <span className='font-semibold'>{sendFps}fps</span>
+                                    <span className='font-semibold'>{sendIntervalMs}ms</span>
                                 </label>
+                                <span className='text-[11px] text-gray-500'>短くするほど帯域とCPU負荷↑・遅延↓（ただしWebSocketでは限界大）</span>
                             </div>
                         </div>
                         <div className='flex-1'>
-                            <p className='text-sm font-semibold text-gray-700'>相手（受信表示）</p>
-                            <div className='mt-2 flex h-56 w-full items-center justify-center rounded-lg bg-black shadow-inner'>
-                                {remoteFrame ? (
-                                    <img src={remoteFrame} alt="Remote frame" className='h-full w-full object-contain' />
-                                ) : (
-                                    <span className='text-xs text-gray-300'>フレーム未受信</span>
-                                )}
-                            </div>
+                            <p className='text-sm font-semibold text-gray-700'>相手（受信再生）</p>
+                            <video ref={remoteVideoRef} autoPlay playsInline controls className='mt-2 h-56 w-full rounded-lg bg-black object-contain shadow-inner' />
                             <div className='mt-2 text-xs text-gray-600'>
                                 {remoteSenderRef.current && <div>送信相手ID: <span className='font-mono text-[11px]'>{remoteSenderRef.current}</span></div>}
-                                {lastFrameAt && <div>最終受信: {new Date(lastFrameAt).toLocaleTimeString()}</div>}
+                                {lastChunkAt && <div>最終受信: {new Date(lastChunkAt).toLocaleTimeString()}</div>}
+                                <div>再生状態: {remoteActive ? 'チャンク受信中 (高遅延想定)' : '未受信'}</div>
                             </div>
                         </div>
                     </div>
@@ -347,21 +471,20 @@ const VideoWebsocket = React.memo(function VideoWebsocket({ initialRoom }: Props
                     <div className='flex flex-col gap-2 rounded-lg bg-gray-100 p-3 sm:flex-row sm:items-center sm:justify-between'>
                         <div className='text-sm text-gray-700'>
                             <div>WebSocket: <span className='font-semibold'>{wsStatus}</span></div>
-                            <div>カメラ: <span className='font-semibold'>{localReady ? '取得済み' : '未取得'}</span></div>
-                            <div>送信: <span className='font-semibold'>{sending ? '実行中 (JPEG over WS)' : '停止中'}</span></div>
+                            <div>カメラ/マイク: <span className='font-semibold'>{localReady ? '取得済み' : '未取得'}</span></div>
+                            <div>送信: <span className='font-semibold'>{sending ? 'MediaRecorderチャンク送信中' : '停止中'}</span></div>
                         </div>
                         <div className='flex flex-wrap gap-2 text-sm text-gray-600'>
                             <Button onClick={() => navigator.clipboard?.writeText(shareLink)} variant='default'>
                                 招待リンクをコピー
                             </Button>
-                            <span className='text-xs text-gray-500'>別ブラウザで同じリンクを開くとフレームが届きます。</span>
+                            <span className='text-xs text-gray-500'>別ブラウザで同じリンクを開くとチャンクが届きます。</span>
                         </div>
                     </div>
 
                     {infoMessage && <div className='rounded-md bg-blue-50 p-3 text-sm text-blue-700'>{infoMessage}</div>}
                     {error && <div className='rounded-md bg-red-50 p-3 text-sm text-red-700'>{error}</div>}
                 </div>
-                <canvas ref={canvasRef} className='hidden' />
             </div>
         </WebLayout>
     )
